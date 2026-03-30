@@ -1,17 +1,21 @@
 {
-  "name": "juce-mcp",
+  "name": "@ray0404/juce-audio-mcp",
   "version": "1.0.0",
   "description": "MCP server providing instant access to JUCE framework documentation with online fetching capabilities",
-  "author": "DSP Developer",
+  "author": "Ray0404",
   "license": "MIT",
   "main": "dist/index.js",
   "type": "module",
+  "bin": {
+    "juce-audio-mcp": "dist/cli.js"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "test": "vitest",
-    "lint": "eslint src/**/*.ts"
+    "lint": "eslint src/**/*.ts",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
@@ -30,5 +34,26 @@
   },
   "engines": {
     "node": ">=18.0.0"
-  }
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "keywords": [
+    "juce",
+    "mcp",
+    "model-context-protocol",
+    "audio",
+    "dsp",
+    "documentation",
+    "music-production"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ray0404/juce-audio-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ray0404/juce-audio-mcp/issues"
+  },
+  "homepage": "https://github.com/ray0404/juce-audio-mcp#readme"
 }
