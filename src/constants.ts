@@ -8,8 +8,8 @@
 export const SERVER_NAME = 'juce-mcp';
 export const SERVER_VERSION = '1.0.0';
 
-// JUCE Documentation base URLs
-export const JUCE_DOCS_BASE = 'https://juce.com/learn/documentation/';
+// JUCE Documentation base URLs (corrected)
+export const JUCE_DOCS_BASE = 'https://docs.juce.com/master/';
 export const JUCE_FORUM_BASE = 'https://forum.juce.com/';
 export const JUCE_TUTORIALS_BASE = 'https://juce.com/learn/tutorials/';
 

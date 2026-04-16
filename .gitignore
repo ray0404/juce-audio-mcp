@@ -47,3 +47,8 @@ temp/
 *.pem
 *.key
 site/docs/*
+site/
+repo*.*
+REPORT.md
+.repomixignore
+.gitignore

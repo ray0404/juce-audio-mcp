@@ -19,346 +19,462 @@ import {
   GetTopicHelpSchema,
 } from './schemas.js';
 import { JUCE_DOCS_BASE, JUCE_TUTORIALS_BASE, JUCE_FORUM_BASE } from './constants.js';
+import { createLogger } from './logger.js';
+import { serializeError } from './errors.js';
+import {
+  sanitizeClassName,
+  sanitizeModuleName,
+  sanitizeQuery,
+  sanitizeLimit
+} from './validation.js';
 
-/**
- * Tool: Search JUCE classes
- * Searches for JUCE classes matching a query
- */
+const logger = createLogger('tools');
+
+// ============================================
+// Tool implementations with proper error handling
+// ============================================
+
 export async function searchClasses(args: z.infer<typeof SearchClassesSchema>) {
-  const { query, limit = 20, module } = args;
+  const startTime = Date.now();
   
-  const localIndex = loadLocalClassIndex();
-  const localResults: ClassInfo[] = [];
-  
-  const queryLower = query.toLowerCase();
-  
-  localIndex.forEach((classInfo, name) => {
-    if (localResults.length >= limit) return;
-    if (module && classInfo.module !== module) return;
+  try {
+    const { query, limit = 20, module } = args;
     
-    if (name.toLowerCase().includes(queryLower) || 
+    // Sanitize inputs
+    const sanitizedQuery = sanitizeQuery(query);
+    const sanitizedLimit = sanitizeLimit(limit, 20, 100);
+    const sanitizedModule = module ? sanitizeModuleName(module) : undefined;
+    
+    logger.debug('searchClasses called', { query: sanitizedQuery, limit: sanitizedLimit, module: sanitizedModule });
+
+    const localIndex = loadLocalClassIndex();
+    const localResults: ClassInfo[] = [];
+
+    const queryLower = sanitizedQuery.toLowerCase();
+
+for (const [name, classInfo] of localIndex) {
+    if (localResults.length >= sanitizedLimit) break;
+    if (sanitizedModule && classInfo.module !== sanitizedModule) continue;
+
+    if (name.toLowerCase().includes(queryLower) ||
         classInfo.fullName.toLowerCase().includes(queryLower)) {
       localResults.push(classInfo);
     }
-  });
+  }
 
-  if (localResults.length === 0) {
-    const onlineResults = await searchClassesOnline(query, limit);
+    if (localResults.length === 0) {
+      const onlineResults = await searchClassesOnline(sanitizedQuery, sanitizedLimit);
+      logger.info(`searchClasses completed (online fallback)`, { 
+        query: sanitizedQuery, 
+        results: onlineResults.length,
+        durationMs: Date.now() - startTime 
+      });
+      
+      return {
+        content: [{
+          type: 'text' as const,
+          text: JSON.stringify({
+            query: sanitizedQuery,
+            results: onlineResults.slice(0, sanitizedLimit),
+            source: 'online',
+            baseUrl: JUCE_DOCS_BASE,
+          }, null, 2),
+        }],
+      };
+    }
+
+    logger.info(`searchClasses completed`, { 
+      query: sanitizedQuery, 
+      results: localResults.length,
+      source: 'local',
+      durationMs: Date.now() - startTime 
+    });
+
     return {
       content: [{
         type: 'text' as const,
         text: JSON.stringify({
-          query,
-          results: onlineResults.slice(0, limit),
-          source: 'online',
+          query: sanitizedQuery,
+          results: localResults,
+          count: localResults.length,
+          source: 'local',
           baseUrl: JUCE_DOCS_BASE,
         }, null, 2),
       }],
     };
-  }
-
-  return {
-    content: [{
-      type: 'text' as const,
-      text: JSON.stringify({
-        query,
-        results: localResults,
-        count: localResults.length,
-        source: 'local',
-        baseUrl: JUCE_DOCS_BASE,
-      }, null, 2),
-    }],
-  };
-}
-
-/**
- * Tool: Get JUCE class details
- * Retrieves detailed documentation for a specific class
- */
-export async function getClassDetails(args: z.infer<typeof GetClassSchema>) {
-  const { className, includeMethods = true } = args;
-  
-  let classInfo = await fetchClassDocumentation(className);
-  
-  if (!classInfo) {
-    const localIndex = loadLocalClassIndex();
-    classInfo = localIndex.get(className) || null;
-  }
-
-  if (!classInfo) {
-    return {
-      content: [{
-        type: 'text' as const,
-        text: JSON.stringify({
-          name: className,
-          found: false,
-          suggestion: `Class "${className}" not found in local index.`,
-          onlineUrl: `${JUCE_DOCS_BASE}search.html?q=${encodeURIComponent(className)}`,
-          instructions: 'Use the online search URL above to find the latest documentation for this class.',
-        }, null, 2),
-      }],
-    };
-  }
-
-  // Get methods if requested and available
-  let methods: MethodInfo[] = [];
-  if (includeMethods) {
-    methods = extractMethodsFromHtml(className);
-  }
-
-  // Get detailed content
-  let content = '';
-  try {
-    const detailedContent = await fetchClassContent(className);
-    if (detailedContent) {
-      content = detailedContent;
-    }
   } catch (error) {
-    // Continue with basic info
+    logger.error('searchClasses failed', { error: serializeError(error) });
+    throw error;
   }
-
-  return {
-    content: [{
-      type: 'text' as const,
-      text: JSON.stringify({
-        ...classInfo,
-        found: true,
-        methods: methods.length > 0 ? methods : undefined,
-        content: content || 'View full documentation online.',
-        onlineUrl: `${JUCE_DOCS_BASE}${classInfo.href}`,
-        includeMethods,
-      }, null, 2),
-    }],
-  };
 }
 
-/**
- * Tool: Search JUCE documentation
- * General search across all JUCE documentation
- */
-export async function searchDocumentation(args: z.infer<typeof SearchDocsSchema>) {
-  const { query, type = 'all', limit = 10 } = args;
+export async function getClassDetails(args: z.infer<typeof GetClassSchema>) {
+  const startTime = Date.now();
   
-  const results: {
-    classes?: ClassInfo[];
-    modules?: ModuleInfo[];
-    tutorials?: { title: string; url: string }[];
-  } = {};
-
-  if (type === 'all' || type === 'classes') {
-    const localIndex = loadLocalClassIndex();
-    const classResults: ClassInfo[] = [];
+  try {
+    const { className, includeMethods = true } = args;
     
-    const queryLower = query.toLowerCase();
-    localIndex.forEach((classInfo, name) => {
-      if (classResults.length >= limit) return;
-      if (name.toLowerCase().includes(queryLower)) {
-        classResults.push(classInfo);
+    // Sanitize class name
+    const sanitizedClassName = sanitizeClassName(className);
+    
+    logger.debug('getClassDetails called', { className: sanitizedClassName, includeMethods });
+
+    let classInfo = await fetchClassDocumentation(sanitizedClassName);
+
+    if (!classInfo) {
+      const localIndex = loadLocalClassIndex();
+      classInfo = localIndex.get(sanitizedClassName) || null;
+    }
+
+    if (!classInfo) {
+      logger.info(`getClassDetails - class not found`, { className: sanitizedClassName });
+      return {
+        content: [{
+          type: 'text' as const,
+          text: JSON.stringify({
+            name: sanitizedClassName,
+            found: false,
+            suggestion: `Class "${sanitizedClassName}" not found in local index.`,
+            onlineUrl: `${JUCE_DOCS_BASE}search.html?q=${encodeURIComponent(sanitizedClassName)}`,
+            instructions: 'Use the online search URL above to find the latest documentation for this class.',
+          }, null, 2),
+        }],
+      };
+    }
+
+    // Get methods if requested
+    let methods: MethodInfo[] = [];
+    if (includeMethods) {
+      methods = extractMethodsFromHtml(sanitizedClassName);
+    }
+
+    // Get detailed content
+    let content = '';
+    try {
+      const detailedContent = await fetchClassContent(sanitizedClassName);
+      if (detailedContent) {
+        content = detailedContent;
       }
+    } catch (error) {
+      logger.warn('Failed to fetch detailed content', { 
+        className: sanitizedClassName, 
+        error: serializeError(error) 
+      });
+    }
+
+    logger.info(`getClassDetails completed`, { 
+      className: sanitizedClassName, 
+      found: true,
+      methodsCount: methods.length,
+      hasContent: !!content,
+      durationMs: Date.now() - startTime 
     });
-    
-    results.classes = classResults.length > 0 ? classResults : undefined;
-  }
 
-  if (type === 'all' || type === 'modules') {
-    const localModules = loadLocalModuleIndex();
-    const moduleResults = localModules.filter(m => 
-      m.name.toLowerCase().includes(query.toLowerCase()) ||
-      m.description.toLowerCase().includes(query.toLowerCase())
-    );
-    results.modules = moduleResults.length > 0 ? moduleResults.slice(0, limit) : undefined;
-  }
-
-  if (type === 'all' || type === 'tutorials') {
-    results.tutorials = await fetchTutorials(query);
-  }
-
-  return {
-    content: [{
-      type: 'text' as const,
-      text: JSON.stringify({
-        query,
-        type,
-        results,
-        links: {
-          classesIndex: `${JUCE_DOCS_BASE}${type === 'all' || type === 'classes' ? 'classes.html' : ''}`,
-          modulesIndex: `${JUCE_DOCS_BASE}index.html`,
-          tutorials: JUCE_TUTORIALS_BASE,
-          forum: JUCE_FORUM_BASE,
-        },
-      }, null, 2),
-    }],
-  };
-}
-
-/**
- * Tool: Get JUCE module information
- * Retrieves information about a specific JUCE module
- */
-export async function getModuleInfo(args: z.infer<typeof GetModuleSchema>) {
-  const { moduleName, includeClasses = true } = args;
-  
-  const modulePrefix = moduleName.startsWith('juce_') ? '' : 'juce_';
-  const fullModuleName = `${modulePrefix}${moduleName}`;
-  
-  const localModules = loadLocalModuleIndex();
-  const module = localModules.find(m => 
-    m.fullName === fullModuleName || 
-    m.fullName === moduleName ||
-    m.name === moduleName
-  );
-
-  if (!module) {
     return {
       content: [{
         type: 'text' as const,
         text: JSON.stringify({
-          name: moduleName,
-          found: false,
-          suggestion: `Module "${fullModuleName}" not found in local index.`,
-          allModules: localModules.map(m => m.name),
-          onlineUrl: `${JUCE_DOCS_BASE}namespace${fullModuleName}.html`,
+          ...classInfo,
+          found: true,
+          methods: methods.length > 0 ? methods : undefined,
+          content: content || 'View full documentation online.',
+          onlineUrl: `${JUCE_DOCS_BASE}${classInfo.href}`,
+          includeMethods,
         }, null, 2),
       }],
     };
+  } catch (error) {
+    logger.error('getClassDetails failed', { error: serializeError(error) });
+    throw error;
   }
-
-  let classes: ClassInfo[] = [];
-  if (includeClasses) {
-    const localIndex = loadLocalClassIndex();
-    localIndex.forEach((classInfo) => {
-      if (classInfo.module === fullModuleName || classInfo.module === moduleName) {
-        classes.push(classInfo);
-      }
-    });
-  }
-
-  return {
-    content: [{
-      type: 'text' as const,
-      text: JSON.stringify({
-        ...module,
-        found: true,
-        classes,
-        classCount: classes.length,
-        onlineUrl: `${JUCE_DOCS_BASE}${module.href}`,
-      }, null, 2),
-    }],
-  };
 }
 
-/**
- * Tool: Get help for a topic
- * Provides overview and links for a specific JUCE topic
- */
-export async function getTopicHelp(args: z.infer<typeof GetTopicHelpSchema>) {
-  const { topic, includeExamples = false } = args;
+export async function searchDocumentation(args: z.infer<typeof SearchDocsSchema>) {
+  const startTime = Date.now();
   
-  const topicLower = topic.toLowerCase();
-  
-  const topicMap: Record<string, { modules: string[]; classes: string[]; description: string }> = {
-    'audio': {
-      modules: ['juce_audio_basics', 'juce_audio_devices', 'juce_audio_formats', 'juce_audio_processors'],
-      classes: ['AudioProcessor', 'AudioBuffer', 'AudioSource', 'MidiMessage'],
-      description: 'Audio processing, buffer management, MIDI handling, and audio I/O',
-    },
-    'dsp': {
-      modules: ['juce_dsp'],
-      classes: ['dsp::SampleBuffer', 'dsp::ProcessorBase', 'dsp::FFT', 'dsp::Gain', 'dsp::Filter'],
-      description: 'Digital Signal Processing utilities including FFT, filters, and sample buffers',
-    },
-    'plugin': {
-      modules: ['juce_audio_plugin_client', 'juce_audio_processors'],
-      classes: ['AudioPluginInstance', 'AudioProcessor', 'PluginDescription'],
-      description: 'VST, VST3, AU, AAX plugin development and hosting',
-    },
-    'gui': {
-      modules: ['juce_gui_basics', 'juce_gui_extra'],
-      classes: ['Component', 'Slider', 'Button', 'TextEditor', 'Graphics'],
-      description: 'Graphical user interface components and painting',
-    },
-    'graphics': {
-      modules: ['juce_graphics'],
-      classes: ['Graphics', 'Image', 'Font', 'Colour'],
-      description: '2D graphics rendering, fonts, colors, and image manipulation',
-    },
-    'midi': {
-      modules: ['juce_audio_basics'],
-      classes: ['MidiMessage', 'MidiInput', 'MidiOutput', 'MidiBuffer'],
-      description: 'MIDI message handling, input/output devices',
-    },
-    'file': {
-      modules: ['juce_core'],
-      classes: ['File', 'FileInputStream', 'FileOutputStream', 'MemoryBlock'],
-      description: 'File I/O, streams, and memory management',
-    },
-    'animation': {
-      modules: ['juce_animation'],
-      classes: ['AnimatedComponent', 'Timer'],
-      description: 'Animation and timing utilities',
-    },
-  };
+  try {
+    const { query, type = 'all', limit = 10 } = args;
+    
+    // Sanitize inputs
+    const sanitizedQuery = sanitizeQuery(query);
+    const sanitizedLimit = sanitizeLimit(limit, 10, 50);
+    
+    logger.debug('searchDocumentation called', { query: sanitizedQuery, type, limit: sanitizedLimit });
 
-  let topicInfo = topicMap[topicLower];
+    const results: {
+      classes?: ClassInfo[];
+      modules?: ModuleInfo[];
+      tutorials?: { title: string; url: string }[];
+    } = {};
+
+    if (type === 'all' || type === 'classes') {
+      const localIndex = loadLocalClassIndex();
+      const classResults: ClassInfo[] = [];
+
+      const queryLower = sanitizedQuery.toLowerCase();
+      localIndex.forEach((classInfo, name) => {
+        if (classResults.length >= sanitizedLimit) return;
+        if (name.toLowerCase().includes(queryLower)) {
+          classResults.push(classInfo);
+        }
+      });
+
+      results.classes = classResults.length > 0 ? classResults : undefined;
+    }
+
+    if (type === 'all' || type === 'modules') {
+      const localModules = loadLocalModuleIndex();
+      const moduleResults = localModules.filter(m =>
+        m.name.toLowerCase().includes(sanitizedQuery.toLowerCase()) ||
+        m.description.toLowerCase().includes(sanitizedQuery.toLowerCase())
+      );
+      results.modules = moduleResults.length > 0 ? moduleResults.slice(0, sanitizedLimit) : undefined;
+    }
+
+    if (type === 'all' || type === 'tutorials') {
+      results.tutorials = await fetchTutorials(sanitizedQuery);
+    }
+
+    logger.info(`searchDocumentation completed`, { 
+      query: sanitizedQuery, 
+      type,
+      classesCount: results.classes?.length || 0,
+      modulesCount: results.modules?.length || 0,
+      tutorialsCount: results.tutorials?.length || 0,
+      durationMs: Date.now() - startTime 
+    });
+
+    return {
+      content: [{
+        type: 'text' as const,
+        text: JSON.stringify({
+          query: sanitizedQuery,
+          type,
+          results,
+          links: {
+            classesIndex: `${JUCE_DOCS_BASE}${type === 'all' || type === 'classes' ? 'classes.html' : ''}`,
+            modulesIndex: `${JUCE_DOCS_BASE}index.html`,
+            tutorials: JUCE_TUTORIALS_BASE,
+            forum: JUCE_FORUM_BASE,
+          },
+        }, null, 2),
+      }],
+    };
+  } catch (error) {
+    logger.error('searchDocumentation failed', { error: serializeError(error) });
+    throw error;
+  }
+}
+
+export async function getModuleInfo(args: z.infer<typeof GetModuleSchema>) {
+  const startTime = Date.now();
   
-  if (!topicInfo) {
-    for (const [key, info] of Object.entries(topicMap)) {
-      if (topicLower.includes(key) || key.includes(topicLower)) {
-        topicInfo = info;
-        break;
+  try {
+    const { moduleName, includeClasses = true } = args;
+    
+    // Sanitize module name
+    const sanitizedModuleName = sanitizeModuleName(moduleName);
+    
+    logger.debug('getModuleInfo called', { moduleName: sanitizedModuleName, includeClasses });
+
+    const modulePrefix = sanitizedModuleName.startsWith('juce_') ? '' : 'juce_';
+    const fullModuleName = `${modulePrefix}${sanitizedModuleName}`;
+
+    const localModules = loadLocalModuleIndex();
+    const module = localModules.find(m =>
+      m.fullName === fullModuleName ||
+      m.fullName === sanitizedModuleName ||
+      m.name === sanitizedModuleName
+    );
+
+    if (!module) {
+      logger.info(`getModuleInfo - module not found`, { moduleName: sanitizedModuleName });
+      return {
+        content: [{
+          type: 'text' as const,
+          text: JSON.stringify({
+            name: sanitizedModuleName,
+            found: false,
+            suggestion: `Module "${fullModuleName}" not found in local index.`,
+            allModules: localModules.map(m => m.name),
+            onlineUrl: `${JUCE_DOCS_BASE}namespace${fullModuleName}.html`,
+          }, null, 2),
+        }],
+      };
+    }
+
+    let classes: ClassInfo[] = [];
+    if (includeClasses) {
+      const localIndex = loadLocalClassIndex();
+      localIndex.forEach((classInfo) => {
+        if (classInfo.module === fullModuleName || classInfo.module === sanitizedModuleName) {
+          classes.push(classInfo);
+        }
+      });
+    }
+
+    logger.info(`getModuleInfo completed`, { 
+      moduleName: sanitizedModuleName, 
+      found: true,
+      classCount: classes.length,
+      durationMs: Date.now() - startTime 
+    });
+
+    return {
+      content: [{
+        type: 'text' as const,
+        text: JSON.stringify({
+          ...module,
+          found: true,
+          classes,
+          classCount: classes.length,
+          onlineUrl: `${JUCE_DOCS_BASE}${module.href}`,
+        }, null, 2),
+      }],
+    };
+  } catch (error) {
+    logger.error('getModuleInfo failed', { error: serializeError(error) });
+    throw error;
+  }
+}
+
+export async function getTopicHelp(args: z.infer<typeof GetTopicHelpSchema>) {
+  const startTime = Date.now();
+  
+  try {
+    const { topic, includeExamples = false } = args;
+    
+    // Sanitize topic
+    const sanitizedTopic = sanitizeQuery(topic, 100);
+    
+    logger.debug('getTopicHelp called', { topic: sanitizedTopic, includeExamples });
+
+    const topicLower = sanitizedTopic.toLowerCase();
+
+    const topicMap: Record<string, { modules: string[]; classes: string[]; description: string }> = {
+      'audio': {
+        modules: ['juce_audio_basics', 'juce_audio_devices', 'juce_audio_formats', 'juce_audio_processors'],
+        classes: ['AudioProcessor', 'AudioBuffer', 'AudioSource', 'MidiMessage'],
+        description: 'Audio processing, buffer management, MIDI handling, and audio I/O',
+      },
+      'dsp': {
+        modules: ['juce_dsp'],
+        classes: ['dsp::SampleBuffer', 'dsp::ProcessorBase', 'dsp::FFT', 'dsp::Gain', 'dsp::Filter'],
+        description: 'Digital Signal Processing utilities including FFT, filters, and sample buffers',
+      },
+      'plugin': {
+        modules: ['juce_audio_plugin_client', 'juce_audio_processors'],
+        classes: ['AudioPluginInstance', 'AudioProcessor', 'PluginDescription'],
+        description: 'VST, VST3, AU, AAX plugin development and hosting',
+      },
+      'gui': {
+        modules: ['juce_gui_basics', 'juce_gui_extra'],
+        classes: ['Component', 'Slider', 'Button', 'TextEditor', 'Graphics'],
+        description: 'Graphical user interface components and painting',
+      },
+      'graphics': {
+        modules: ['juce_graphics'],
+        classes: ['Graphics', 'Image', 'Font', 'Colour'],
+        description: '2D graphics rendering, fonts, colors, and image manipulation',
+      },
+      'midi': {
+        modules: ['juce_audio_basics'],
+        classes: ['MidiMessage', 'MidiInput', 'MidiOutput', 'MidiBuffer'],
+        description: 'MIDI message handling, input/output devices',
+      },
+      'file': {
+        modules: ['juce_core'],
+        classes: ['File', 'FileInputStream', 'FileOutputStream', 'MemoryBlock'],
+        description: 'File I/O, streams, and memory management',
+      },
+      'animation': {
+        modules: ['juce_animation'],
+        classes: ['AnimatedComponent', 'Timer'],
+        description: 'Animation and timing utilities',
+      },
+    };
+
+    let topicInfo = topicMap[topicLower];
+
+    if (!topicInfo) {
+      for (const [key, info] of Object.entries(topicMap)) {
+        if (topicLower.includes(key) || key.includes(topicLower)) {
+          topicInfo = info;
+          break;
+        }
       }
     }
-  }
 
-  if (!topicInfo) {
-    const tutorials = await fetchTutorials(topic);
+    if (!topicInfo) {
+      const tutorials = await fetchTutorials(sanitizedTopic);
+      logger.info(`getTopicHelp - topic not mapped`, { topic: sanitizedTopic, tutorialsCount: tutorials.length });
+      
+      return {
+        content: [{
+          type: 'text' as const,
+          text: JSON.stringify({
+            topic: sanitizedTopic,
+            found: false,
+            suggestion: 'No specific topic mapping found.',
+            tutorials,
+            searchUrl: `${JUCE_DOCS_BASE}search.html?q=${encodeURIComponent(sanitizedTopic)}`,
+          }, null, 2),
+        }],
+      };
+    }
+
+    const localIndex = loadLocalClassIndex();
+    const relevantClasses = topicInfo.classes
+      .map(c => localIndex.get(c))
+      .filter((c): c is ClassInfo => c !== undefined);
+
+    logger.info(`getTopicHelp completed`, { 
+      topic: sanitizedTopic, 
+      found: true,
+      relatedClasses: relevantClasses.length,
+      durationMs: Date.now() - startTime 
+    });
+
     return {
       content: [{
         type: 'text' as const,
         text: JSON.stringify({
-          topic,
-          found: false,
-          suggestion: 'No specific topic mapping found.',
-          tutorials,
-          searchUrl: `${JUCE_DOCS_BASE}search.html?q=${encodeURIComponent(topic)}`,
+          topic: sanitizedTopic,
+          found: true,
+          description: topicInfo.description,
+          relatedModules: topicInfo.modules,
+          relatedClasses: relevantClasses,
+          includeExamples,
+          links: {
+            tutorials: `${JUCE_TUTORIALS_BASE}?q=${encodeURIComponent(sanitizedTopic)}`,
+            forum: `${JUCE_FORUM_BASE}?q=${encodeURIComponent(sanitizedTopic)}`,
+            docs: `${JUCE_DOCS_BASE}search.html?q=${encodeURIComponent(sanitizedTopic)}`,
+          },
         }, null, 2),
       }],
     };
+  } catch (error) {
+    logger.error('getTopicHelp failed', { error: serializeError(error) });
+    throw error;
   }
-
-  const localIndex = loadLocalClassIndex();
-  const relevantClasses = topicInfo.classes
-    .map(c => localIndex.get(c))
-    .filter((c): c is ClassInfo => c !== undefined);
-
-  return {
-    content: [{
-      type: 'text' as const,
-      text: JSON.stringify({
-        topic,
-        found: true,
-        description: topicInfo.description,
-        relatedModules: topicInfo.modules,
-        relatedClasses: relevantClasses,
-        includeExamples,
-        links: {
-          tutorials: `${JUCE_TUTORIALS_BASE}?q=${encodeURIComponent(topic)}`,
-          forum: `${JUCE_FORUM_BASE}?q=${encodeURIComponent(topic)}`,
-          docs: `${JUCE_DOCS_BASE}search.html?q=${encodeURIComponent(topic)}`,
-        },
-      }, null, 2),
-    }],
-  };
 }
 
 // ============================================
-// MCP Resources
+// MCP Resources with pagination
 // ============================================
 
-export function getResources() {
+export interface ResourcePage {
+  resources: { uri: string; name: string; description: string }[];
+  total: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+}
+
+export function getResources(page: number = 0, pageSize: number = 50) {
   const localIndex = loadLocalClassIndex();
   const localModules = loadLocalModuleIndex();
-  
+
   const classUris: { uri: string; name: string; description: string }[] = [];
   localIndex.forEach((info, name) => {
     classUris.push({
@@ -367,7 +483,7 @@ export function getResources() {
       description: info.description || `${info.module} class`,
     });
   });
-  
+
   const moduleUris: { uri: string; name: string; description: string }[] = [];
   localModules.forEach((info) => {
     moduleUris.push({
@@ -377,9 +493,28 @@ export function getResources() {
     });
   });
 
+  // Paginate class resources
+  const startIndex = page * pageSize;
+  const endIndex = startIndex + pageSize;
+  const paginatedClasses = classUris.slice(startIndex, endIndex);
+
   return {
-    classResources: classUris.slice(0, 100),
+    classResources: paginatedClasses,
     moduleResources: moduleUris,
+    pagination: {
+      classes: {
+        total: classUris.length,
+        page,
+        pageSize,
+        hasMore: endIndex < classUris.length,
+      },
+      modules: {
+        total: moduleUris.length,
+        page: 0,
+        pageSize: moduleUris.length,
+        hasMore: false,
+      },
+    },
   };
 }
 
@@ -436,7 +571,10 @@ export function getPrompts() {
   ];
 }
 
+// ============================================
 // Tool definitions for MCP server
+// ============================================
+
 export const tools = [
   {
     name: 'search_classes',
